@@ -1,0 +1,7 @@
+.env
+*.csv
+*.html
+*.zip
+.venv/
+.pdf
+.png 
