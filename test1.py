@@ -9,9 +9,10 @@ import folium
 from folium.plugins import MousePosition
 from folium.map import CustomPane
 from dotenv import load_dotenv
+import shapely 
 
 from emission import EmissionModel
-
+from transition import TransitionModel
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
@@ -20,40 +21,65 @@ SEARCH_RADIUS_M = 50.0    # candidate segments considered per point
 SIGMA = 8.0
 SIMPLIFY_TOL = 0.00001
 DELTA_TIME = 5          # s; older previous points are ignored for heading
-MIN_MOVE_M = 3.0        # m; below this, bearing is jitter, so ignore it
+MIN_MOVE_M = 1.0        # m; below this, bearing is jitter, so ignore it
 SIGMA_HEADING = 30.0    # deg
 DIRECTED = False        # False: segment direction is ambiguous (two-way roads)
+W_DISTANCE = 1.0
+W_HEADING = 3.0
 
-
-# CSV_PATH = "Feb_27_Mar_16_gps_snappings_6.csv"
+CSV_PATH = "Feb_27_Mar_16_gps_snappings_6.csv"
 # CSV_PATH = "Apr_12_AND_Apr_13_gps_snappings_1.csv"
 # CSV_PATH = "Mar_15_gps_snappings_1.csv"
-CSV_PATH = "Mar_18_Mar_29_gps_snappings_1.csv"
+# CSV_PATH = "Mar_18_Mar_29_gps_snappings_1.csv"
 ZIP_PATH = Path(__file__).resolve().with_name("FW_2026_shapefile-20261015T171206Z-1-001.zip")
 OUT_HTML = Path("gps_map.html")
 OUT_CSV = Path("matched_points_with_segments.csv")
 OUT_CANDIDATES_CSV = Path("emission_candidates.csv")   # every point/segment pair + score
+if not ZIP_PATH.exists():
+    raise FileNotFoundError(f"ZIP file not found: {ZIP_PATH}")
 
+#configuring the map background 
 load_dotenv()
 import os
 api_key = os.getenv("CARTO_API_KEY")
 
-emission = EmissionModel(sigma=SIGMA)
+#initalize emission model 
+emission = EmissionModel(sigma=SIGMA, sigma_heading=SIGMA_HEADING, directed=DIRECTED, w_distance=W_DISTANCE, w_heading=W_HEADING)
 
+#----------------------------------------------------------------------------
+#helper functions for adding heading information to emission model and map
+#----------------------------------------------------------------------------
 
-def emission_score(dist_m: float) -> float:
-    """Single adapter to EmissionModel. Edit this line if your API differs."""
-    return emission.log_probability(dist_m)   # <-- change to match emission.py
+def bearing_deg(dx, dy):
+    return (np.degrees(np.arctan2(dx, dy)) + 360.0) % 360.0   # 0 = north, clockwise
 
+def point_headings(pts_m, delta_time, min_move_m):
+    """Bearing prev->current, NaN where unavailable."""
+    s = pts_m.sort_values("timestamp", kind="stable")   # add groupby("trip_id") if you have one
+    dx, dy = s.geometry.x.diff(), s.geometry.y.diff()
+    dt = s["timestamp"].diff().dt.total_seconds()
+    ok = (dt > 0) & (dt <= delta_time) & (np.hypot(dx, dy) >= min_move_m)
+    h = pd.Series(bearing_deg(dx, dy), index=s.index).where(ok)
+    return h.reindex(pts_m.index)
 
-if not ZIP_PATH.exists():
-    raise FileNotFoundError(f"ZIP file not found: {ZIP_PATH}")
+def segment_bearing_at_point(seg_geoms, pt_geoms, half_window=2.0):
+    """Local direction of each segment at the point nearest to pt (vectorized)."""
+    pos = shapely.line_locate_point(seg_geoms, pt_geoms)
+    length = shapely.length(seg_geoms)
+    a = shapely.line_interpolate_point(seg_geoms, np.maximum(pos - half_window, 0))
+    b = shapely.line_interpolate_point(seg_geoms, np.minimum(pos + half_window, length))
+    return bearing_deg(shapely.get_x(b) - shapely.get_x(a),
+                       shapely.get_y(b) - shapely.get_y(a))
+
+#---------------------------------------------------------------------------
+
 
 # ---------------------------------------------------------------------------
 # Load data
 # ---------------------------------------------------------------------------
 df = pd.read_csv(CSV_PATH)
-df["timestamp"] = pd.to_datetime(df["timestamp"])
+df["timestamp"] = pd.to_datetime(df["timestamp"], unit="s")
+print(df["timestamp"].head())
 
 points = gpd.GeoDataFrame(
     df,
@@ -92,18 +118,47 @@ p_geom = gpd.GeoSeries(pts_m.geometry.loc[cand["pt_idx"]].values, crs=metric_crs
 s_geom = gpd.GeoSeries(segs_m.geometry.loc[cand["seg_idx"]].values, crs=metric_crs)
 cand["dist_m"] = p_geom.distance(s_geom, align=False).values
 
-# Emission score for each candidate
-cand["emission"] = [emission_score(d) for d in cand["dist_m"]]
+# # Emission score for each candidate
+# cand["emission"] = [emission_score(d) for d in cand["dist_m"]]
+pt_heading = point_headings(pts_m, DELTA_TIME, MIN_MOVE_M)
+cand["pt_heading"]  = pt_heading.loc[cand["pt_idx"]].values
+cand["seg_heading"] = segment_bearing_at_point(s_geom.to_numpy(), p_geom.to_numpy())
+
+d_m   = cand["dist_m"].values
+pt_h  = cand["pt_heading"].values
+seg_h = cand["seg_heading"].values
+
+cand["heading_diff"]     = emission.angle_diff(pt_h, seg_h)
+cand["emission_dist"]    = emission.log_probability(d_m)
+cand["emission_heading"] = emission.log_probability_heading(pt_h, seg_h)
+cand["emission"]         = emission.log_probability_total(d_m, pt_h, seg_h)
+
+cand["offset"] = shapely.line_locate_point(s_geom.to_numpy(), p_geom.to_numpy())
+
+trans = TransitionModel(segs_m, beta=20.0, snap_tol=1.0)
+order = pts_m["timestamp"].sort_values(kind="stable").index
+path = trans.viterbi(
+    cand,
+    pts_xy=np.column_stack([pts_m.geometry.x, pts_m.geometry.y]),
+    order=order,
+    timestamps=pts_m["timestamp"],
+    max_gap_s=30,
+).set_index("pt_idx")
+
 cand.to_csv(OUT_CANDIDATES_CSV, index=False)
 
 
 # Best candidate per point = highest emission score
-best = cand.loc[cand.groupby("pt_idx")["emission"].idxmax()].set_index("pt_idx")
+best = cand.merge(path.reset_index(), on=["pt_idx", "seg_idx"]).set_index("pt_idx")
+emit_best = cand.loc[cand.groupby("pt_idx")["emission"].idxmax()].set_index("pt_idx")
 closest = cand.loc[cand.groupby("pt_idx")["dist_m"].idxmin()].set_index("pt_idx")
 
 matched = points.copy().reset_index(drop=True)
+matched["pt_heading"] = pt_heading.values
+
 matched["closest_Seg_ID"] = closest["Seg_ID"].reindex(matched.index)
 matched["nearest_Seg_ID"] = best["Seg_ID"].reindex(matched.index)
+matched["emission_Seg_ID"] = emit_best["Seg_ID"].reindex(matched.index)
 matched["distance_ft"] = best["dist_m"].reindex(matched.index) / 0.3048
 matched["emission"] = best["emission"].reindex(matched.index)
 matched["emission_matches_closest"] = (
@@ -113,7 +168,7 @@ matched["emission_diff_from_closest"] = (~matched["emission_matches_closest"]).a
 matched["Seg_ID"] = matched["nearest_Seg_ID"]
 
 too_far = matched["Seg_ID"].isna() | (matched["distance_ft"] > MAX_DIST_FT)
-matched.loc[too_far, "Seg_ID"] = pd.NA
+# matched.loc[too_far, "Seg_ID"] = pd.NA
 
 # Three-way status: match / mismatch / unlabeled
 seg_int = matched["Seg_ID"].astype("Int64")
@@ -147,7 +202,6 @@ emission_diff_seg_ids = set(
 segs = gdf[["Seg_ID", "geometry"]].copy().to_crs("EPSG:4326")
 segs["geometry"] = segs.geometry.simplify(SIMPLIFY_TOL, preserve_topology=True)
 try:
-    import shapely
     segs["geometry"] = shapely.set_precision(segs.geometry.values, 1e-6)
 except Exception:
     pass
@@ -157,9 +211,11 @@ segs["is_emission_diff"] = segs["Seg_ID"].isin({str(s) for s in emission_diff_se
 
 
 pts = matched.to_crs("EPSG:4326")[
-    ["lat", "lon", "label", "Seg_ID", "nearest_Seg_ID", "distance_ft",
-     "emission", "status", "geometry"]
+    ["lat", "lon", "label", "Seg_ID", "nearest_Seg_ID", "emission_Seg_ID", "distance_ft",
+     "emission", "status", "geometry", "timestamp", "pt_heading"]
 ].copy()
+pts["timestamp"] = pts["timestamp"].dt.strftime("%Y-%m-%d %H:%M:%S")
+pts["pt_heading"] = pts["pt_heading"].round(1)
 pts["lat"] = pts["lat"].round(6)
 pts["lon"] = pts["lon"].round(6)
 pts["label"] = pts["label"].astype("Int64").astype(str)
@@ -167,7 +223,7 @@ pts["Seg_ID"] = pts["Seg_ID"].astype("Int64").astype(str).replace("<NA>", "None"
 pts["nearest_Seg_ID"] = pts["nearest_Seg_ID"].astype("Int64").astype(str).replace("<NA>", "None")
 pts["distance_ft"] = pts["distance_ft"].round(1)
 pts["emission"] = pts["emission"].round(3)
-
+pts["emission_Seg_ID"] = pts["emission_Seg_ID"].astype("Int64").astype(str).replace("<NA>", "None")
 print("pts bounds:", pts.total_bounds)
 print("segments bounds:", segs.total_bounds)
 
@@ -202,7 +258,7 @@ def seg_style(feature):
     bad = feature["properties"].get("is_mismatch", False)
     emission_diff = feature["properties"].get("is_emission_diff", False)
     if emission_diff:
-        color = "purple"
+        color = "orange"
         weight = 5
     elif bad:
         color = "red"
@@ -247,19 +303,21 @@ def add_points(frame, name, color, radius, show=True):
             pane="points_pane",
             tooltip=(
                 f"Lat: {row.lat}<br>Lon: {row.lon}<br>"
-                f"Snapped segment ID: {row.Seg_ID}<br>"
-                f"Best emission segment: {row.nearest_Seg_ID}<br>"
+                f"Viterbi segment: {row.nearest_Seg_ID}<br>"
+                f"Emission-only segment: {row.emission_Seg_ID}<br>"
                 f"Provided label: {row.label}<br>"
+                f"Final assigned segment: {row.Seg_ID}<br>"
                 f"Distance (ft): {row.distance_ft}<br>"
-                f"Emission score: {row.emission}"
+                f"Emission score: {row.emission}<br>"
+                f"Point heading: {row.pt_heading}<br>"
+                f"Timestamp: {row.timestamp}"
             ),
         ).add_to(fg)
     fg.add_to(m)
 
-
-add_points(pts[pts["status"] == "match"],     "GPS points (match)",    "#2b8cbe", 5)
-add_points(pts[pts["status"] == "mismatch"],  "GPS points (mismatch)", "red",     5)
-add_points(pts[pts["status"] == "unlabeled"], f"GPS points (unlabeled, >{MAX_DIST_FT} ft)", "#999999", 5)
+add_points(pts[pts["status"] == "match"],     "GPS points (Viterbi = label)",   "#2b8cbe", 5)
+add_points(pts[pts["status"] == "mismatch"],  "GPS points (Viterbi ≠ label)",   "purple",  5)
+add_points(pts[pts["status"] == "unlabeled"], f"GPS points (no Viterbi label, >{MAX_DIST_FT} ft)", "#999999", 5)
 
 MousePosition(position="bottomleft", separator=" | ", num_digits=6, prefix="Lat | Lon:").add_to(m)
 
@@ -268,13 +326,14 @@ legend_html = f"""
             background: white; padding: 8px 12px; border: 1px solid #999;
             border-radius: 4px; font-size: 13px; line-height: 1.6;">
   <span style="color:#555">&#9473;</span> Other segments<br>
-  <span style="color:red">&#9473;</span> Mismatched segments<br>
-  <span style="color:purple">&#9679;</span> Emission disagreement segments<br>
-  <span style="color:#2b8cbe">&#9679;</span> GPS points (label matches)<br>
-  <span style="color:red">&#9679;</span> GPS points (mismatch)<br>
-  <span style="color:#999999">&#9679;</span> Unlabeled (&gt; {MAX_DIST_FT} ft from any segment)
+  <span style="color:red">&#9473;</span> Segments with a Viterbi/label mismatch<br>
+  <span style="color:orange">&#9473;</span> Viterbi picked a non-closest segment<br>
+  <span style="color:#2b8cbe">&#9679;</span> Viterbi label matches provided label<br>
+  <span style="color:purple">&#9679;</span> Viterbi label differs from provided label<br>
+  <span style="color:#999999">&#9679;</span> No Viterbi label (&gt; {MAX_DIST_FT} ft from any segment)
 </div>
 """
+
 m.get_root().html.add_child(folium.Element(legend_html))
 folium.LayerControl(collapsed=False).add_to(m)
 
