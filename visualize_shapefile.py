@@ -1,3 +1,4 @@
+import argparse
 import os
 from pathlib import Path
 
@@ -16,10 +17,20 @@ from matching import match_gps, MAX_DIST_FT, ZIP_PATH
 # ---------------------------------------------------------------------------
 SIMPLIFY_TOL = 0.00001
 
-CSV_PATH = "Feb_27_Mar_16_gps_snappings_6.csv"
-# CSV_PATH = "Apr_12_AND_Apr_13_gps_snappings_1.csv"
-# CSV_PATH = "Mar_15_gps_snappings_1.csv"
-# CSV_PATH = "Mar_18_Mar_29_gps_snappings_1.csv"
+# Used when no CSV is given on the command line
+DEFAULT_CSV_PATH = "Feb_27_Mar_16_gps_snappings_6.csv"
+# DEFAULT_CSV_PATH = "Apr_12_AND_Apr_13_gps_snappings_1.csv"
+# DEFAULT_CSV_PATH = "Mar_15_gps_snappings_1.csv"
+# DEFAULT_CSV_PATH = "Mar_18_Mar_29_gps_snappings_1.csv"
+
+parser = argparse.ArgumentParser(description="Match GPS points to road segments and build an interactive map.")
+parser.add_argument("csv", nargs="?", default=DEFAULT_CSV_PATH,
+                    help=f"GPS points CSV (default: {DEFAULT_CSV_PATH})")
+args = parser.parse_args()
+CSV_PATH = args.csv
+if not Path(CSV_PATH).is_file():
+    raise SystemExit(f"GPS CSV not found: {CSV_PATH}")
+
 OUT_HTML = Path("gps_map.html")
 OUT_CSV = Path("matched_points_with_segments.csv")
 OUT_CANDIDATES_CSV = Path("emission_candidates.csv")   # every point/segment pair + score
