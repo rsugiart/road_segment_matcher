@@ -84,20 +84,6 @@ class TransitionModel:
         diff = np.minimum(np.abs(net - gps_dist), self.max_diff)   # inf -> max_diff
         return -diff / self.beta
 
-    # def log_matrix(self, seg_a, off_a, seg_b, off_b, gps_dist):
-    #     """(A,B) log P(z_t=j | z_{t-1}=i), each row normalised over the B next-state candidates."""
-    #     limit = gps_dist + self.search_margin * self.beta + self.length[seg_a].max() + self.length[seg_b].max()
-    #     net = self.network_distance(seg_a, off_a, seg_b, off_b, limit)
-    #     with np.errstate(invalid="ignore"):
-    #         score = np.where(np.isfinite(net), -np.abs(net - gps_dist) / self.beta, -np.inf)
-    #     mx = score.max(axis=1, keepdims=True)
-    #     dead = ~np.isfinite(mx[:, 0])                                          # no reachable next state
-    #     mx[dead] = 0.0
-    #     with np.errstate(divide="ignore"):
-    #         logp = score - (mx + np.log(np.exp(score - mx).sum(axis=1, keepdims=True)))
-    #     logp[dead] = -np.log(len(seg_b))                                       # fallback: uniform (path break)
-    #     return logp
-
     # ------------------------------------------------------------------
     def viterbi(self, cand, pts_xy, order, timestamps=None, max_gap_s=None):
         """

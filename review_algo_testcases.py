@@ -97,9 +97,6 @@ STATUS_COLOR = {"match": "#2b8cbe", "mismatch": "purple", "unlabeled": "#999999"
 
 TRAIL_N = 8             # neighbouring GPS points shown on each side
 TRAIL_SECONDS = 60      # ...as long as they are within this many seconds
-# `verdict` = verdict on the ALGORITHM's segment; `closest_verdict` = verdict on the CLOSEST segment
-# ("na" when there is no closest segment, so it is not counted).
-# `label_verdict` = verdict on the PROVIDED LABEL's segment (also asked when the point has no label).
 REVIEW_COLS = ["sample_id", "sample_type", "verdict", "closest_verdict", "label_verdict", "run",
                "shown_Seg_ID", "shown_closest_Seg_ID", "shown_label_Seg_ID",
                "closest_distance_ft", "label_distance_ft", "shown_status", "reviewed_at"]
