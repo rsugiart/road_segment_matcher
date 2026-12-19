@@ -1,134 +1,44 @@
-import tempfile
-import zipfile
+import os
 from pathlib import Path
 
 import pandas as pd
-import geopandas as gpd
 import folium
 from folium.plugins import MousePosition
+from folium.map import CustomPane
 from dotenv import load_dotenv
-from hmm_matcher import HMMMapMatcher, to_meters
-from emission import EmissionModel
+import shapely
 
-import os 
-MAX_DIST_FT = 25
-load_dotenv()  
-api_key = os.getenv("CARTO_API_KEY")
-print(api_key)
-# ---------------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------------
-CSV_PATH = "Apr_12_AND_Apr_13_gps_snappings_1.csv"
-# CSV_PATH = "Mar_18_Mar_29_gps_snappings_1.csv"
-ZIP_PATH = Path(__file__).resolve().with_name("FW_2026_shapefile-20261015T171206Z-1-001.zip")
-OUT_HTML = Path("gps_map.html")
-OUT_CSV = Path("matched_points_with_segments.csv")
+# The algorithm and ALL its parameters (SIGMA, BETA, MAX_DIST_FT, ...) live in matching.py
+from matching import match_gps, MAX_DIST_FT, ZIP_PATH
 
-# Light geometry simplification (in degrees; ~1e-5 deg is about 1 m). Keeps panning snappy.
+# ---------------------------------------------------------------------------
+# Config (map / output only)
+# ---------------------------------------------------------------------------
 SIMPLIFY_TOL = 0.00001
 
-if not ZIP_PATH.exists():
-    raise FileNotFoundError(f"ZIP file not found: {ZIP_PATH}")
+CSV_PATH = "Feb_27_Mar_16_gps_snappings_6.csv"
+# CSV_PATH = "Apr_12_AND_Apr_13_gps_snappings_1.csv"
+# CSV_PATH = "Mar_15_gps_snappings_1.csv"
+# CSV_PATH = "Mar_18_Mar_29_gps_snappings_1.csv"
+OUT_HTML = Path("gps_map.html")
+OUT_CSV = Path("matched_points_with_segments.csv")
+OUT_CANDIDATES_CSV = Path("emission_candidates.csv")   # every point/segment pair + score
+
+#configuring the map background
+load_dotenv()
+api_key = os.getenv("CARTO_API_KEY")
 
 # ---------------------------------------------------------------------------
-# Load data
+# Run the matching pipeline (load data, emission scoring, Viterbi, statuses)
 # ---------------------------------------------------------------------------
-df = pd.read_csv(CSV_PATH)
-df["timestamp"] = pd.to_datetime(df["timestamp"])
+result = match_gps(CSV_PATH, ZIP_PATH)
+matched = result.matched
+gdf = result.gdf
+cand_full = result.cand_full
+cand = result.cand
+keep_idx = result.keep_idx
 
-points = gpd.GeoDataFrame(
-    df,
-    geometry=gpd.points_from_xy(df["lon"], df["lat"]),
-    crs="EPSG:4326",
-)
-
-# Extract the shapefile first (avoids the Windows GDAL '/vsizip/C:/...' issue).
-with zipfile.ZipFile(ZIP_PATH) as zf:
-    shp_name = next((n for n in zf.namelist() if n.lower().endswith(".shp")), None)
-    if shp_name is None:
-        raise ValueError(f"No .shp file found in {ZIP_PATH}")
-    with tempfile.TemporaryDirectory() as tmpdir:
-        zf.extractall(tmpdir)
-        gdf = gpd.read_file(Path(tmpdir) / shp_name)
-
-print("Number of features:", len(gdf))
-print("Shapefile CRS:", gdf.crs)
-print("Geometry types:", gdf.geometry.geom_type.unique())
-
-# # Do the matching in the shapefile's CRS so distance_m is in the shapefile's units
-# points = points.to_crs(gdf.crs)
-
-# ---------------------------------------------------------------------------
-# Nearest-segment match
-# ---------------------------------------------------------------------------
-# Make sure we measure distance in a projected CRS, then convert to feet.
-# HMM needs a metric CRS (meters)
-gdf_m = to_meters(gdf)
-pts_m = points.to_crs(gdf_m.crs)
-
-matcher = HMMMapMatcher(gdf_m, seg_id_col="Seg_ID", emission=EmissionModel(sigma=8.0))
-res = matcher.match(pts_m, time_col="timestamp")   # add group_col="vehicle_id" if you have one
-
-# Work in the original shapefile CRS from here on, as before
-matched = points.to_crs(gdf.crs).join(res)
-
-matched["Seg_ID"] = matched["hmm_Seg_ID"]
-matched["nearest_Seg_ID"] = matched["Seg_ID"]
-matched["distance_ft"] = matched["hmm_dist_m"] / 0.3048
-
-too_far = matched["hmm_offroad"] | (matched["distance_ft"] > MAX_DIST_FT)
-matched.loc[too_far, "Seg_ID"] = pd.NA
-
-# Three-way status: match / mismatch / unlabeled
-seg_int = matched["Seg_ID"].astype("Int64")
-lab_int = matched["label"].astype("Int64")
-matched["label_matches"] = (lab_int == seg_int).fillna(False).astype(bool)
-
-matched["status"] = "mismatch"
-matched.loc[matched["label_matches"], "status"] = "match"
-matched.loc[too_far, "status"] = "unlabeled"
-# the rest of your status / label_matches logic stays the same
-
-
-# matched = gpd.sjoin_nearest(
-#     points,
-#     gdf[["Seg_ID", "geometry"]],
-#     how="left",
-#     distance_col="distance_raw",
-# )
-# matched = matched[~matched.index.duplicated(keep="first")]
-
-# # Distance in feet regardless of the CRS's native unit
-# matched["distance_ft"] = matched["distance_raw"] * meters_per_unit / 0.3048
-# matched = matched.drop(columns=["distance_raw"])
-
-# # Keep the raw nearest segment for debugging, then blank out far-away matches
-# matched["nearest_Seg_ID"] = matched["Seg_ID"]
-# too_far = matched["distance_ft"] > MAX_DIST_FT
-# matched.loc[too_far, "Seg_ID"] = pd.NA
-
-# # Three-way status: match / mismatch / unlabeled
-# seg_int = matched["Seg_ID"].astype("Int64")
-# lab_int = matched["label"].astype("Int64")
-# matched["label_matches"] = (lab_int == seg_int).fillna(False).astype(bool)
-
-# matched["status"] = "mismatch"
-# matched.loc[matched["label_matches"], "status"] = "match"
-# matched.loc[too_far, "status"] = "unlabeled"
-
-
-# matched = gpd.sjoin_nearest(
-#     points,
-#     gdf[["Seg_ID", "geometry"]],
-#     how="left",
-#     distance_col="distance_m",
-# )
-# # Equidistant ties can create duplicate rows; keep one row per original point
-# matched = matched[~matched.index.duplicated(keep="first")]
-
-# matched["label_matches"] = (
-#     matched["label"].astype("Int64") == matched["Seg_ID"].astype("Int64")
-# )
+cand.to_csv(OUT_CANDIDATES_CSV, index=False)
 
 to_save = matched.copy()
 to_save["geometry_wkt"] = to_save.geometry.to_wkt()
@@ -140,69 +50,47 @@ assigned = matched[matched["status"] != "unlabeled"]
 print("Total GPS points:", len(matched))
 print(matched["status"].value_counts())
 print("Mismatch rate (among assigned points):", len(mismatches) / max(len(assigned), 1))
-print(mismatches[["lat", "lon", "label", "Seg_ID", "distance_ft"]])
+print(mismatches[["lat", "lon", "label", "Seg_ID", "distance_ft", "emission"]])
 
 mismatch_seg_ids = set(mismatches["Seg_ID"].dropna().astype("Int64"))
-# # Save matched output (geometry as WKT)
-# to_save = matched.copy()
-# to_save["geometry_wkt"] = to_save.geometry.to_wkt()
-# to_save.drop(columns=["geometry"]).to_csv(OUT_CSV, index=False)
-# print(f"Saved matched data to: {OUT_CSV.resolve()}")
-
-# mismatches = matched[~matched["label_matches"].fillna(False)]
-# print("Total GPS points:", len(matched))
-# print("Matching labels:", int(matched["label_matches"].sum()))
-# print("Mismatch rate:", (~matched["label_matches"].fillna(False)).mean())
-# print(mismatches[["lat", "lon", "label", "Seg_ID", "distance_m"]])
-
-# mismatch_seg_ids = set(mismatches["Seg_ID"].dropna().astype("Int64"))
+emission_diff_seg_ids = set(
+    matched.loc[~matched["emission_matches_closest"], "nearest_Seg_ID"].dropna().astype("Int64")
+)
 
 # ---------------------------------------------------------------------------
 # Prepare lightweight layers for the web map (EPSG:4326)
-# Only the columns shown on hover are embedded, which keeps the HTML small.
 # ---------------------------------------------------------------------------
 segs = gdf[["Seg_ID", "geometry"]].copy().to_crs("EPSG:4326")
 segs["geometry"] = segs.geometry.simplify(SIMPLIFY_TOL, preserve_topology=True)
 try:
-    import shapely
-    segs["geometry"] = shapely.set_precision(segs.geometry.values, 1e-6)  # trim coordinate digits
+    segs["geometry"] = shapely.set_precision(segs.geometry.values, 1e-6)
 except Exception:
     pass
 segs["Seg_ID"] = segs["Seg_ID"].astype("Int64").astype(str)
 segs["is_mismatch"] = segs["Seg_ID"].isin({str(s) for s in mismatch_seg_ids})
+segs["is_emission_diff"] = segs["Seg_ID"].isin({str(s) for s in emission_diff_seg_ids})
 
 
 pts = matched.to_crs("EPSG:4326")[
-    ["lat", "lon", "label", "Seg_ID", "nearest_Seg_ID", "distance_ft", "status", "geometry"]
+    ["lat", "lon", "label", "Seg_ID", "nearest_Seg_ID", "emission_Seg_ID", "distance_ft",
+     "emission", "status", "geometry", "timestamp", "pt_heading"]
 ].copy()
+pts["timestamp"] = pts["timestamp"].dt.strftime("%Y-%m-%d %H:%M:%S")
+pts["pt_heading"] = pts["pt_heading"].round(1)
 pts["lat"] = pts["lat"].round(6)
 pts["lon"] = pts["lon"].round(6)
 pts["label"] = pts["label"].astype("Int64").astype(str)
 pts["Seg_ID"] = pts["Seg_ID"].astype("Int64").astype(str).replace("<NA>", "None")
-pts["nearest_Seg_ID"] = pts["nearest_Seg_ID"].astype("Int64").astype(str)
+pts["nearest_Seg_ID"] = pts["nearest_Seg_ID"].astype("Int64").astype(str).replace("<NA>", "None")
 pts["distance_ft"] = pts["distance_ft"].round(1)
-
-# pts = matched.to_crs("EPSG:4326")[
-#     ["lat", "lon", "label", "Seg_ID", "distance_m", "label_matches", "geometry"]
-# ].copy()
-# pts["lat"] = pts["lat"].round(6)
-# pts["lon"] = pts["lon"].round(6)
-# pts["label"] = pts["label"].astype("Int64").astype(str)
-# pts["Seg_ID"] = pts["Seg_ID"].astype("Int64").astype(str)
-# pts["distance_m"] = pts["distance_m"].round(2)
-# pts["label_matches"] = pts["label_matches"].fillna(False).astype(bool)
-
-
-print("matched rows:", len(matched))
-print("pts rows:", len(pts))
+pts["emission"] = pts["emission"].round(3)
+pts["emission_Seg_ID"] = pts["emission_Seg_ID"].astype("Int64").astype(str).replace("<NA>", "None")
 print("pts bounds:", pts.total_bounds)
 print("segments bounds:", segs.total_bounds)
-print(pts.head())
 
 # ---------------------------------------------------------------------------
 # Build the map
 # ---------------------------------------------------------------------------
-# Use the full combined bounds so the view includes both segments and GPS points.
 combined_bounds = None
 for g in [segs, pts]:
     if not g.empty:
@@ -214,12 +102,7 @@ for g in [segs, pts]:
             max(combined_bounds[3], b[3]),
         ]
 
-m = folium.Map(
-    tiles=None,
-    prefer_canvas=True,
-    zoom_control=True,
-    control_scale=True,
-)
+m = folium.Map(tiles=None, prefer_canvas=True, zoom_control=True, control_scale=True)
 
 if combined_bounds is not None:
     minx, miny, maxx, maxy = combined_bounds
@@ -231,39 +114,39 @@ folium.TileLayer(
     name="CARTO Voyager",
 ).add_to(m)
 
-# Segments: draw first so points sit on top.
+
 def seg_style(feature):
     bad = feature["properties"].get("is_mismatch", False)
+    emission_diff = feature["properties"].get("is_emission_diff", False)
+    if emission_diff:
+        color = "orange"
+        weight = 5
+    elif bad:
+        color = "red"
+        weight = 4
+    else:
+        color = "#555555"
+        weight = 2
     return {
-        "color": "red" if bad else "#555555",
-        "weight": 4 if bad else 2,
+        "color": color,
+        "weight": weight,
         "opacity": 0.9,
         "fillOpacity": 0.0,
     }
+
 
 folium.GeoJson(
     segs,
     name="Road segments",
     style_function=seg_style,
     highlight_function=lambda f: {"weight": 7, "color": "#1f78ff", "opacity": 1.0},
-    tooltip=folium.GeoJsonTooltip(
-        fields=["Seg_ID"], aliases=["Segment ID:"], sticky=True
-    ),
+    tooltip=folium.GeoJsonTooltip(fields=["Seg_ID"], aliases=["Segment ID:"], sticky=True),
     smooth_factor=1.5,
     show=True,
 ).add_to(m)
 
-# Points: draw last so they remain visible on top of segment lines.
-point_tooltip = folium.GeoJsonTooltip(
-    fields=["lat", "lon", "Seg_ID", "label", "distance_m"],
-    aliases=["Lat:", "Lon:", "Snapped segment ID:", "Provided label:", "Distance (m):"],
-    sticky=True,
-)
+CustomPane("points_pane", z_index=650).add_to(m)
 
-
-from folium.map import CustomPane
-
-CustomPane("points_pane", z_index=650).add_to(m)   # above overlayPane (400)
 
 def add_points(frame, name, color, radius, show=True):
     if frame.empty:
@@ -281,69 +164,94 @@ def add_points(frame, name, color, radius, show=True):
             pane="points_pane",
             tooltip=(
                 f"Lat: {row.lat}<br>Lon: {row.lon}<br>"
-                f"Snapped segment ID: {row.Seg_ID}<br>"
-                f"Nearest segment (any distance): {row.nearest_Seg_ID}<br>"
+                f"Viterbi segment: {row.nearest_Seg_ID}<br>"
+                f"Emission-only segment: {row.emission_Seg_ID}<br>"
                 f"Provided label: {row.label}<br>"
-                f"Distance (ft): {row.distance_ft}"
+                f"Final assigned segment: {row.Seg_ID}<br>"
+                f"Distance (ft): {row.distance_ft}<br>"
+                f"Emission score: {row.emission}<br>"
+                f"Point heading: {row.pt_heading}<br>"
+                f"Timestamp: {row.timestamp}"
             ),
         ).add_to(fg)
     fg.add_to(m)
 
-add_points(pts[pts["status"] == "match"],     "GPS points (match)",     "#2b8cbe", 7)
-add_points(pts[pts["status"] == "mismatch"],  "GPS points (mismatch)",  "red",     8)
-add_points(pts[pts["status"] == "unlabeled"], f"GPS points (unlabeled, >{MAX_DIST_FT} ft)", "#999999", 7)
+add_points(pts[pts["status"] == "match"],     "GPS points (Viterbi = label)",   "#2b8cbe", 5)
+add_points(pts[pts["status"] == "mismatch"],  "GPS points (Viterbi ≠ label)",   "purple",  5)
+add_points(pts[pts["status"] == "unlabeled"], f"GPS points (no Viterbi label, >{MAX_DIST_FT} ft)", "#999999", 5)
 
-# def add_points(frame, name, color, radius, show=True):
-#     if frame.empty:
-#         return
-#     fg = folium.FeatureGroup(name=name, show=show)
-#     for row in frame.itertuples():
-#         folium.CircleMarker(
-#             location=[row.geometry.y, row.geometry.x],
-#             radius=radius,
-#             color=color,
-#             weight=1,
-#             fill=True,
-#             fill_color=color,
-#             fill_opacity=0.9,
-#             pane="points_pane",
-#             tooltip=(
-#                 f"Lat: {row.lat}<br>Lon: {row.lon}<br>"
-#                 f"Snapped segment ID: {row.Seg_ID}<br>"
-#                 f"Provided label: {row.label}<br>"
-#                 f"Distance (m): {row.distance_m}"
-#             ),
-#         ).add_to(fg)
-#     fg.add_to(m)
+MousePosition(position="bottomleft", separator=" | ", num_digits=6, prefix="Lat | Lon:").add_to(m)
 
-# add_points(pts[pts["label_matches"]], "GPS points (match)", "#2b8cbe", 7)
-# add_points(pts[~pts["label_matches"]], "GPS points (mismatch)", "red", 8)
-
-# Live cursor lat/lon readout (also useful when hovering over segments)
-MousePosition(
-    position="bottomleft",
-    separator=" | ",
-    num_digits=6,
-    prefix="Lat | Lon:",
-).add_to(m)
-
-# Legend
-legend_html = """
+legend_html = f"""
 <div style="position: fixed; bottom: 30px; right: 10px; z-index: 9999;
             background: white; padding: 8px 12px; border: 1px solid #999;
             border-radius: 4px; font-size: 13px; line-height: 1.6;">
   <span style="color:#555">&#9473;</span> Other segments<br>
-  <span style="color:red">&#9473;</span> Mismatched segments<br>
-  <span style="color:#2b8cbe">&#9679;</span> GPS points (label matches)<br>
-  <span style="color:red">&#9679;</span> GPS points (mismatch)
-  <span style="color:#999999">&#9679;</span> Unlabeled (&gt; 30 ft from any segment)
+  <span style="color:red">&#9473;</span> Segments with a Viterbi/label mismatch<br>
+  <span style="color:orange">&#9473;</span> Viterbi picked a non-closest segment<br>
+  <span style="color:#2b8cbe">&#9679;</span> Viterbi label matches provided label<br>
+  <span style="color:purple">&#9679;</span> Viterbi label differs from provided label<br>
+  <span style="color:#999999">&#9679;</span> No Viterbi label (&gt; {MAX_DIST_FT} ft from any segment)
 </div>
 """
-m.get_root().html.add_child(folium.Element(legend_html))
 
+m.get_root().html.add_child(folium.Element(legend_html))
 folium.LayerControl(collapsed=False).add_to(m)
 
 m.save(OUT_HTML)
 print(f"Saved interactive map to: {OUT_HTML.resolve()}")
-print("GPS bounds:", points.total_bounds)
-print("Shapefile bounds in EPSG:4326:", gdf.to_crs("EPSG:4326").total_bounds)
+
+# ---------------------------------------------------------------------------
+# Summary statistics
+# ---------------------------------------------------------------------------
+provided_label_present = matched["label"].notna()
+originally_labeled = matched.loc[provided_label_present].copy()
+
+mismatch_mask = (
+    provided_label_present
+    & matched["Seg_ID"].notna()
+    & ~matched["label_matches"]
+)
+mismatch_count = int(mismatch_mask.sum())
+mismatch_pct_originally_labeled = (
+    mismatch_count / len(originally_labeled) * 100 if len(originally_labeled) else 0.0
+)
+
+viterbi_assigned_count = int(matched["Seg_ID"].notna().sum())
+previously_nan_assigned_count = int(
+    (matched["Seg_ID"].notna() & matched["label"].isna()).sum()
+)
+stat4_numerator = mismatch_count + previously_nan_assigned_count
+stat4_pct_assigned = (
+    stat4_numerator / viterbi_assigned_count * 100
+    if viterbi_assigned_count else 0.0
+)
+
+no_viterbi_count = int(matched["Seg_ID"].isna().sum())
+no_viterbi_pct = no_viterbi_count / len(matched) * 100 if len(matched) else 0.0
+points_with_candidates = set(cand_full["pt_idx"].unique())
+no_candidate_count = int(sum(idx not in points_with_candidates for idx in range(len(matched))))
+no_candidate_pct = no_candidate_count / len(matched) * 100 if len(matched) else 0.0
+
+originally_unlabeled_count = int((~provided_label_present).sum())
+originally_unlabeled_pct = (
+    originally_unlabeled_count / len(matched) * 100 if len(matched) else 0.0
+)
+
+print("\n--- Summary statistics ---")
+print(f"1. Viterbi label differs from provided label: "
+      f"{mismatch_count} / {len(originally_labeled)} originally labeled points "
+      f"({mismatch_pct_originally_labeled:.2f}%)")
+print(f"2. Points with no Viterbi label: {no_viterbi_count} / {len(matched)} "
+      f"({no_viterbi_pct:.2f}%)")
+print(f"   Points with no candidate road segments: {no_candidate_count} / {len(matched)} "
+      f"({no_candidate_pct:.2f}%)")
+print(f"3. Originally unlabeled points (provided label missing): "
+      f"{originally_unlabeled_count} / {len(matched)} "
+      f"({originally_unlabeled_pct:.2f}%)")
+print(f"4. Viterbi mismatches incl. originally unlabeled: "
+      f"({mismatch_count} differing originally-labeled points + "
+      f"{previously_nan_assigned_count} originally-unlabeled points) / "
+      f"{viterbi_assigned_count} Viterbi-labeled points "
+      f"= {stat4_numerator} / {viterbi_assigned_count} "
+      f"({stat4_pct_assigned:.2f}%)")
