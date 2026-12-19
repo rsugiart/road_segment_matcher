@@ -17,7 +17,8 @@ from scipy.spatial import cKDTree
 
 
 class TransitionModel:
-    def __init__(self, segs_m, beta=20.0, snap_tol=1.0, search_margin=10.0):
+    def __init__(self, segs_m, beta=20.0, snap_tol=1.0, search_margin=10.0,
+                 max_diff=60.0, w_trans=1.0):
         """
         segs_m: GeoDataFrame in a METRIC CRS, reset_index(drop=True), LineString geometries.
                 Row position == seg_idx used everywhere below.
@@ -32,6 +33,8 @@ class TransitionModel:
         self.search_margin = search_margin
         self.geoms = geoms
         self.length = shapely.length(geoms)      # offsets from line_locate_point are along the original geometry
+        self.max_diff = max_diff
+        self.w_trans = w_trans
 
         # --- connectivity: cluster endpoints within snap_tol into graph nodes ---
         # MultiLineStrings: merge touching parts; if parts stay disjoint, use first part's start / last part's end.
@@ -72,19 +75,28 @@ class TransitionModel:
         same = seg_a[:, None] == seg_b[None, :]                                # same segment: direct offset gap
         return np.where(same, np.abs(off_a[:, None] - off_b[None, :]), total)
 
+
+
     def log_matrix(self, seg_a, off_a, seg_b, off_b, gps_dist):
-        """(A,B) log P(z_t=j | z_{t-1}=i), each row normalised over the B next-state candidates."""
+        """(A,B) log transition score. Unreachable pairs get the max penalty, not -inf."""
         limit = gps_dist + self.search_margin * self.beta + self.length[seg_a].max() + self.length[seg_b].max()
         net = self.network_distance(seg_a, off_a, seg_b, off_b, limit)
-        with np.errstate(invalid="ignore"):
-            score = np.where(np.isfinite(net), -np.abs(net - gps_dist) / self.beta, -np.inf)
-        mx = score.max(axis=1, keepdims=True)
-        dead = ~np.isfinite(mx[:, 0])                                          # no reachable next state
-        mx[dead] = 0.0
-        with np.errstate(divide="ignore"):
-            logp = score - (mx + np.log(np.exp(score - mx).sum(axis=1, keepdims=True)))
-        logp[dead] = -np.log(len(seg_b))                                       # fallback: uniform (path break)
-        return logp
+        diff = np.minimum(np.abs(net - gps_dist), self.max_diff)   # inf -> max_diff
+        return -diff / self.beta
+
+    # def log_matrix(self, seg_a, off_a, seg_b, off_b, gps_dist):
+    #     """(A,B) log P(z_t=j | z_{t-1}=i), each row normalised over the B next-state candidates."""
+    #     limit = gps_dist + self.search_margin * self.beta + self.length[seg_a].max() + self.length[seg_b].max()
+    #     net = self.network_distance(seg_a, off_a, seg_b, off_b, limit)
+    #     with np.errstate(invalid="ignore"):
+    #         score = np.where(np.isfinite(net), -np.abs(net - gps_dist) / self.beta, -np.inf)
+    #     mx = score.max(axis=1, keepdims=True)
+    #     dead = ~np.isfinite(mx[:, 0])                                          # no reachable next state
+    #     mx[dead] = 0.0
+    #     with np.errstate(divide="ignore"):
+    #         logp = score - (mx + np.log(np.exp(score - mx).sum(axis=1, keepdims=True)))
+    #     logp[dead] = -np.log(len(seg_b))                                       # fallback: uniform (path break)
+    #     return logp
 
     # ------------------------------------------------------------------
     def viterbi(self, cand, pts_xy, order, timestamps=None, max_gap_s=None):
@@ -113,7 +125,7 @@ class TransitionModel:
             else:
                 gps = float(np.hypot(*(pts_xy[c] - pts_xy[p])))
                 trans = self.log_matrix(seg[t - 1], off[t - 1], seg[t], off[t], gps)
-            cum = score[:, None] + trans                                       # (A,B)
+            cum = score[:, None] + self.w_trans * trans                                     # (A,B)
             back.append(cum.argmax(axis=0))
             score = cum.max(axis=0) + em[t]
 

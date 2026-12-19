@@ -1,183 +1,44 @@
-import tempfile
-import zipfile
+import os
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
-import geopandas as gpd
 import folium
 from folium.plugins import MousePosition
 from folium.map import CustomPane
 from dotenv import load_dotenv
-import shapely 
+import shapely
 
-from emission import EmissionModel
-from transition import TransitionModel
+# The algorithm and ALL its parameters (SIGMA, BETA, MAX_DIST_FT, ...) live in matching.py
+from matching import match_gps, MAX_DIST_FT, ZIP_PATH
+
 # ---------------------------------------------------------------------------
-# Config
+# Config (map / output only)
 # ---------------------------------------------------------------------------
-MAX_DIST_FT = 30        # beyond this, a point is "unlabeled"
-SEARCH_RADIUS_M = 50.0    # candidate segments considered per point
-SIGMA = 8.0
 SIMPLIFY_TOL = 0.00001
-DELTA_TIME = 5          # s; older previous points are ignored for heading
-MIN_MOVE_M = 1.0        # m; below this, bearing is jitter, so ignore it
-SIGMA_HEADING = 30.0    # deg
-DIRECTED = False        # False: segment direction is ambiguous (two-way roads)
-W_DISTANCE = 1.0
-W_HEADING = 3.0
 
 CSV_PATH = "Feb_27_Mar_16_gps_snappings_6.csv"
 # CSV_PATH = "Apr_12_AND_Apr_13_gps_snappings_1.csv"
 # CSV_PATH = "Mar_15_gps_snappings_1.csv"
 # CSV_PATH = "Mar_18_Mar_29_gps_snappings_1.csv"
-ZIP_PATH = Path(__file__).resolve().with_name("FW_2026_shapefile-20261015T171206Z-1-001.zip")
 OUT_HTML = Path("gps_map.html")
 OUT_CSV = Path("matched_points_with_segments.csv")
 OUT_CANDIDATES_CSV = Path("emission_candidates.csv")   # every point/segment pair + score
-if not ZIP_PATH.exists():
-    raise FileNotFoundError(f"ZIP file not found: {ZIP_PATH}")
 
-#configuring the map background 
+#configuring the map background
 load_dotenv()
-import os
 api_key = os.getenv("CARTO_API_KEY")
 
-#initalize emission model 
-emission = EmissionModel(sigma=SIGMA, sigma_heading=SIGMA_HEADING, directed=DIRECTED, w_distance=W_DISTANCE, w_heading=W_HEADING)
-
-#----------------------------------------------------------------------------
-#helper functions for adding heading information to emission model and map
-#----------------------------------------------------------------------------
-
-def bearing_deg(dx, dy):
-    return (np.degrees(np.arctan2(dx, dy)) + 360.0) % 360.0   # 0 = north, clockwise
-
-def point_headings(pts_m, delta_time, min_move_m):
-    """Bearing prev->current, NaN where unavailable."""
-    s = pts_m.sort_values("timestamp", kind="stable")   # add groupby("trip_id") if you have one
-    dx, dy = s.geometry.x.diff(), s.geometry.y.diff()
-    dt = s["timestamp"].diff().dt.total_seconds()
-    ok = (dt > 0) & (dt <= delta_time) & (np.hypot(dx, dy) >= min_move_m)
-    h = pd.Series(bearing_deg(dx, dy), index=s.index).where(ok)
-    return h.reindex(pts_m.index)
-
-def segment_bearing_at_point(seg_geoms, pt_geoms, half_window=2.0):
-    """Local direction of each segment at the point nearest to pt (vectorized)."""
-    pos = shapely.line_locate_point(seg_geoms, pt_geoms)
-    length = shapely.length(seg_geoms)
-    a = shapely.line_interpolate_point(seg_geoms, np.maximum(pos - half_window, 0))
-    b = shapely.line_interpolate_point(seg_geoms, np.minimum(pos + half_window, length))
-    return bearing_deg(shapely.get_x(b) - shapely.get_x(a),
-                       shapely.get_y(b) - shapely.get_y(a))
-
-#---------------------------------------------------------------------------
-
-
 # ---------------------------------------------------------------------------
-# Load data
+# Run the matching pipeline (load data, emission scoring, Viterbi, statuses)
 # ---------------------------------------------------------------------------
-df = pd.read_csv(CSV_PATH)
-df["timestamp"] = pd.to_datetime(df["timestamp"], unit="s")
-print(df["timestamp"].head())
-
-points = gpd.GeoDataFrame(
-    df,
-    geometry=gpd.points_from_xy(df["lon"], df["lat"]),
-    crs="EPSG:4326",
-)
-
-with zipfile.ZipFile(ZIP_PATH) as zf:
-    shp_name = next((n for n in zf.namelist() if n.lower().endswith(".shp")), None)
-    if shp_name is None:
-        raise ValueError(f"No .shp file found in {ZIP_PATH}")
-    with tempfile.TemporaryDirectory() as tmpdir:
-        zf.extractall(tmpdir)
-        gdf = gpd.read_file(Path(tmpdir) / shp_name)
-
-print("Number of features:", len(gdf))
-print("Shapefile CRS:", gdf.crs)
-print("Geometry types:", gdf.geometry.geom_type.unique())
-
-# ---------------------------------------------------------------------------
-# Emission-only matching (per point, no sequence/transition model)
-# ---------------------------------------------------------------------------
-metric_crs = gdf.estimate_utm_crs()
-segs_m = gdf[["Seg_ID", "geometry"]].to_crs(metric_crs).reset_index(drop=True)
-pts_m = points.to_crs(metric_crs).reset_index(drop=True)
-
-# Candidate generation: every segment within SEARCH_RADIUS_M of each point
-buf = pts_m[["geometry"]].copy()
-buf["geometry"] = buf.geometry.buffer(SEARCH_RADIUS_M)
-cand = gpd.sjoin(buf, segs_m, how="inner", predicate="intersects")
-cand = cand.rename_axis("pt_idx").reset_index()
-cand = cand.rename(columns={"index_right": "seg_idx"})[["pt_idx", "seg_idx", "Seg_ID"]]
-
-# Exact point-to-segment distance (meters)
-p_geom = gpd.GeoSeries(pts_m.geometry.loc[cand["pt_idx"]].values, crs=metric_crs)
-s_geom = gpd.GeoSeries(segs_m.geometry.loc[cand["seg_idx"]].values, crs=metric_crs)
-cand["dist_m"] = p_geom.distance(s_geom, align=False).values
-
-# # Emission score for each candidate
-# cand["emission"] = [emission_score(d) for d in cand["dist_m"]]
-pt_heading = point_headings(pts_m, DELTA_TIME, MIN_MOVE_M)
-cand["pt_heading"]  = pt_heading.loc[cand["pt_idx"]].values
-cand["seg_heading"] = segment_bearing_at_point(s_geom.to_numpy(), p_geom.to_numpy())
-
-d_m   = cand["dist_m"].values
-pt_h  = cand["pt_heading"].values
-seg_h = cand["seg_heading"].values
-
-cand["heading_diff"]     = emission.angle_diff(pt_h, seg_h)
-cand["emission_dist"]    = emission.log_probability(d_m)
-cand["emission_heading"] = emission.log_probability_heading(pt_h, seg_h)
-cand["emission"]         = emission.log_probability_total(d_m, pt_h, seg_h)
-
-cand["offset"] = shapely.line_locate_point(s_geom.to_numpy(), p_geom.to_numpy())
-
-trans = TransitionModel(segs_m, beta=20.0, snap_tol=1.0)
-order = pts_m["timestamp"].sort_values(kind="stable").index
-path = trans.viterbi(
-    cand,
-    pts_xy=np.column_stack([pts_m.geometry.x, pts_m.geometry.y]),
-    order=order,
-    timestamps=pts_m["timestamp"],
-    max_gap_s=30,
-).set_index("pt_idx")
+result = match_gps(CSV_PATH, ZIP_PATH)
+matched = result.matched
+gdf = result.gdf
+cand_full = result.cand_full
+cand = result.cand
+keep_idx = result.keep_idx
 
 cand.to_csv(OUT_CANDIDATES_CSV, index=False)
-
-
-# Best candidate per point = highest emission score
-best = cand.merge(path.reset_index(), on=["pt_idx", "seg_idx"]).set_index("pt_idx")
-emit_best = cand.loc[cand.groupby("pt_idx")["emission"].idxmax()].set_index("pt_idx")
-closest = cand.loc[cand.groupby("pt_idx")["dist_m"].idxmin()].set_index("pt_idx")
-
-matched = points.copy().reset_index(drop=True)
-matched["pt_heading"] = pt_heading.values
-
-matched["closest_Seg_ID"] = closest["Seg_ID"].reindex(matched.index)
-matched["nearest_Seg_ID"] = best["Seg_ID"].reindex(matched.index)
-matched["emission_Seg_ID"] = emit_best["Seg_ID"].reindex(matched.index)
-matched["distance_ft"] = best["dist_m"].reindex(matched.index) / 0.3048
-matched["emission"] = best["emission"].reindex(matched.index)
-matched["emission_matches_closest"] = (
-    matched["nearest_Seg_ID"].astype("Int64") == matched["closest_Seg_ID"].astype("Int64")
-).fillna(False).astype(bool)
-matched["emission_diff_from_closest"] = (~matched["emission_matches_closest"]).astype(bool)
-matched["Seg_ID"] = matched["nearest_Seg_ID"]
-
-too_far = matched["Seg_ID"].isna() | (matched["distance_ft"] > MAX_DIST_FT)
-# matched.loc[too_far, "Seg_ID"] = pd.NA
-
-# Three-way status: match / mismatch / unlabeled
-seg_int = matched["Seg_ID"].astype("Int64")
-lab_int = matched["label"].astype("Int64")
-matched["label_matches"] = (lab_int == seg_int).fillna(False).astype(bool)
-
-matched["status"] = "mismatch"
-matched.loc[matched["label_matches"], "status"] = "match"
-matched.loc[too_far, "status"] = "unlabeled"
 
 to_save = matched.copy()
 to_save["geometry_wkt"] = to_save.geometry.to_wkt()
@@ -339,3 +200,58 @@ folium.LayerControl(collapsed=False).add_to(m)
 
 m.save(OUT_HTML)
 print(f"Saved interactive map to: {OUT_HTML.resolve()}")
+
+# ---------------------------------------------------------------------------
+# Summary statistics
+# ---------------------------------------------------------------------------
+provided_label_present = matched["label"].notna()
+originally_labeled = matched.loc[provided_label_present].copy()
+
+mismatch_mask = (
+    provided_label_present
+    & matched["Seg_ID"].notna()
+    & ~matched["label_matches"]
+)
+mismatch_count = int(mismatch_mask.sum())
+mismatch_pct_originally_labeled = (
+    mismatch_count / len(originally_labeled) * 100 if len(originally_labeled) else 0.0
+)
+
+viterbi_assigned_count = int(matched["Seg_ID"].notna().sum())
+previously_nan_assigned_count = int(
+    (matched["Seg_ID"].notna() & matched["label"].isna()).sum()
+)
+stat4_numerator = mismatch_count + previously_nan_assigned_count
+stat4_pct_assigned = (
+    stat4_numerator / viterbi_assigned_count * 100
+    if viterbi_assigned_count else 0.0
+)
+
+no_viterbi_count = int(matched["Seg_ID"].isna().sum())
+no_viterbi_pct = no_viterbi_count / len(matched) * 100 if len(matched) else 0.0
+points_with_candidates = set(cand_full["pt_idx"].unique())
+no_candidate_count = int(sum(idx not in points_with_candidates for idx in range(len(matched))))
+no_candidate_pct = no_candidate_count / len(matched) * 100 if len(matched) else 0.0
+
+originally_unlabeled_count = int((~provided_label_present).sum())
+originally_unlabeled_pct = (
+    originally_unlabeled_count / len(matched) * 100 if len(matched) else 0.0
+)
+
+print("\n--- Summary statistics ---")
+print(f"1. Viterbi label differs from provided label: "
+      f"{mismatch_count} / {len(originally_labeled)} originally labeled points "
+      f"({mismatch_pct_originally_labeled:.2f}%)")
+print(f"2. Points with no Viterbi label: {no_viterbi_count} / {len(matched)} "
+      f"({no_viterbi_pct:.2f}%)")
+print(f"   Points with no candidate road segments: {no_candidate_count} / {len(matched)} "
+      f"({no_candidate_pct:.2f}%)")
+print(f"3. Originally unlabeled points (provided label missing): "
+      f"{originally_unlabeled_count} / {len(matched)} "
+      f"({originally_unlabeled_pct:.2f}%)")
+print(f"4. Viterbi mismatches incl. originally unlabeled: "
+      f"({mismatch_count} differing originally-labeled points + "
+      f"{previously_nan_assigned_count} originally-unlabeled points) / "
+      f"{viterbi_assigned_count} Viterbi-labeled points "
+      f"= {stat4_numerator} / {viterbi_assigned_count} "
+      f"({stat4_pct_assigned:.2f}%)")
